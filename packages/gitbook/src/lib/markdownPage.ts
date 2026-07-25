@@ -24,7 +24,8 @@ import { gfm } from 'micromark-extension-gfm';
 import { remove } from 'unist-util-remove';
 import { visit } from 'unist-util-visit';
 import type { GitBookLinker } from './links';
-import { resolveContentRef, resolveStringContentRef } from './references';
+import { rewriteTreeRefs } from './markdownRefs';
+import { type ResolvedContentRef, resolveContentRef, resolveStringContentRef } from './references';
 import { checkIsAnchor, checkIsExternalURL } from './urls';
 
 /**
@@ -220,6 +221,12 @@ async function renderGroupPageMarkdown(args: {
  * -
  * - the URL of every relative <a> link so it is expressed from the site-root.
  */
+type RefTarget =
+    | { kind: 'external' }
+    | { kind: 'not-ref' }
+    | { kind: 'resolved'; resolved: ResolvedContentRef }
+    | { kind: 'broken'; href: string; resolved: ResolvedContentRef | null };
+
 async function rewriteMarkdownLinks(
     context: GitBookAnyContext,
     tree: Root,
@@ -229,66 +236,98 @@ async function rewriteMarkdownLinks(
 
     const pending: Array<Promise<void>> = [];
 
+    // One resolution policy for every carrier (links, images, definitions,
+    // html attributes), memoized as the same ref often repeats within a page.
+    const targets = new Map<string, Promise<RefTarget>>();
+    const resolveRefTarget = (url: string): Promise<RefTarget> => {
+        let target = targets.get(url);
+        if (!target) {
+            target = (async (): Promise<RefTarget> => {
+                if (checkIsExternalURL(url) || checkIsAnchor(url)) {
+                    return { kind: 'external' };
+                }
+                const contentRef = resolveStringContentRef(url);
+                if (!contentRef) {
+                    return { kind: 'not-ref' };
+                }
+                const resolved = await resolveContentRef(contentRef, context);
+                if (resolved?.href) {
+                    return { kind: 'resolved', resolved };
+                }
+                // We use an absolute URL so that crawler don't follow it.
+                return {
+                    kind: 'broken',
+                    href: `broken://${url.startsWith('/') ? url.slice(1) : url}`,
+                    resolved: resolved ?? null,
+                };
+            })();
+            targets.set(url, target);
+        }
+        return target;
+    };
+
     visit(tree, 'link', (node: Link) => {
         const isMention = isMentionLike(node);
         const original = node.url;
 
-        // Skip anchors, mailto:, http(s):, protocol-like
-        if (checkIsExternalURL(original) || checkIsAnchor(original)) {
-            return;
-        }
+        pending.push(
+            (async () => {
+                const target = await resolveRefTarget(original);
 
-        const contentRef = resolveStringContentRef(original);
+                // Skip anchors, mailto:, http(s):, protocol-like
+                if (target.kind === 'external') {
+                    return;
+                }
 
-        if (contentRef) {
-            pending.push(
-                (async () => {
-                    const resolved = await resolveContentRef(contentRef, context);
-                    if (resolved?.href) {
-                        node.url = resolved.href;
-                    } else {
-                        // We use an absolute URL so that crawler don't follow it.
-                        node.url = `broken://${original.startsWith('/') ? original.slice(1) : original}`;
-                    }
+                if (target.kind === 'not-ref') {
+                    // DEPRECATED: to be removed once rollout for getRevisionPageMarkdown is done
+                    //
+                    // Resolve against the current page’s directory and strip any leading “/” or "../"
+                    // Sometimes the path can be "../" if we are on the default section
+                    // but it means we are just at the root of the site.
+                    const pathInPage = path.posix
+                        .normalize(path.posix.join(currentDir, original))
+                        .replace(/^[\/\.]+/, '');
 
-                    if (isMention) {
-                        // Replace the text for mentions as otherwise it contains the raw ref
-                        if (resolved) {
-                            node.children = [
-                                {
-                                    type: 'text',
-                                    value: resolved.text,
-                                },
-                            ];
-                        } else {
-                            node.children = [
-                                {
-                                    type: 'text',
-                                    value: 'Broken mention',
-                                },
-                            ];
-                        }
-                        node.title = undefined;
-                    }
-                })()
-            );
-        } else {
-            // DEPRECATED: to be removed once rollout for getRevisionPageMarkdown is done
-            //
-            // Resolve against the current page’s directory and strip any leading “/” or "../"
-            // Sometimes the path can be "../" if we are on the default section
-            // but it means we are just at the root of the site.
-            const pathInPage = path.posix
-                .normalize(path.posix.join(currentDir, original))
-                .replace(/^[\/\.]+/, '');
+                    node.url = context.linker.toAbsoluteURL(
+                        context.linker.toPathInSpace(pathInPage)
+                    );
+                    return;
+                }
 
-            node.url = context.linker.toAbsoluteURL(context.linker.toPathInSpace(pathInPage));
-        }
+                node.url = target.kind === 'resolved' ? target.resolved.href : target.href;
+
+                if (isMention) {
+                    // Replace the text for mentions as otherwise it contains the raw ref
+                    node.children = [
+                        {
+                            type: 'text',
+                            value: target.resolved ? target.resolved.text : 'Broken mention',
+                        },
+                    ];
+                    node.title = undefined;
+                }
+            })()
+        );
     });
 
-    if (pending.length > 0) {
-        await Promise.all(pending);
-    }
+    // Resolves a URL when it is an internal content ref; null means "leave untouched".
+    const resolveRefUrl = async (url: string): Promise<string | null> => {
+        const target = await resolveRefTarget(url);
+        if (target.kind === 'resolved') {
+            return target.resolved.href;
+        }
+        if (target.kind === 'broken') {
+            return target.href;
+        }
+        return null;
+    };
+
+    // Image and definition nodes and blocks serialized as raw HTML (card tables,
+    // figures) carry the same internal refs as links but were never visited.
+    // Awaited together with the link promises so a resolver failure in one
+    // carrier cannot leave another's in-flight promise unobserved.
+    await Promise.all([rewriteTreeRefs(tree, resolveRefUrl), ...pending]);
 
     return tree;
 }
